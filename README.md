@@ -16,7 +16,7 @@ Also available directly on Garmin Connect IQ store here https://apps.garmin.com/
 
 You need a Wahoo KICKR BIKE SHIFT and a Garmin device supported by the build you install. The bike must be awake and have an available Bluetooth Low Energy connection.
 
-The project manifest targets Edge 850 and Edge 540. Declaring a build target does not certify hardware compatibility: test the release build on each intended device and firmware combination.
+The project manifest targets Edge 530/830/1030/1040/1050/1060/550/840/Explore/MTB. Declaring a build target does not certify hardware compatibility: test the release build on each intended device and firmware combination.
 
 This is a data field, not a standalone cycling app. Other KICKR models and other smart bikes are not claimed as supported.
 
