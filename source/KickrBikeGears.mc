@@ -1,4 +1,4 @@
-// KickrBikeGears 1.0.0: clean daily-use build, based on working revision 0.8.
+// KickrBikeGears 1.1.0: clean daily-use build, based on working revision 1.0.0.
 // Protocol reference (zero-based positions in bytes 2 and 3):
 // https://github.com/stareat/wahoo-kickr-bike-shift-display/blob/main/wahoo-kickr-bike-shift-display.ino
 using Toybox.Application;
@@ -9,7 +9,7 @@ using Toybox.System;
 using Toybox.WatchUi;
 
 module KickrConfig {
-    const VERSION = "1.0.0";
+    const VERSION = "1.1.0";
     // true = synthetic gears, clearly labelled DEMO. false = real BLE only.
     const DEMO = false;
     const DEMO_FRONT_COUNT = 3;
@@ -370,8 +370,16 @@ class KickrBikeGearsView extends WatchUi.DataField {
     }
 
     // Schematic sizes, not actual tooth counts. Selected position is 1-based.
-    function drawGearGroup(dc, x, y, width, height, count, selected, front, step, fg, bg) {
+      // Older Edge devices (API 3.x) allow at most 9 arguments per call.
+    var _fg = Gfx.COLOR_BLACK;
+    var _bg = Gfx.COLOR_WHITE;
+    var _step = 0;
+
+    function drawGearGroup(dc, x, y, width, height, count, selected, front) {
         // Shared step ensures identical front/rear bar widths.
+        var step = _step;
+        var fg = _fg;
+        var bg = _bg;
         var barWidth = step - 3;
         if (barWidth < 2 || height < 8) { return; }
         var startX = x + ((width - count * step) / 2).toNumber();
@@ -473,10 +481,13 @@ class KickrBikeGearsView extends WatchUi.DataField {
             dc.setColor(fg, bg);
             dc.drawLine(frontX + frontWidth + gap / 2, yTop,
                 frontX + frontWidth + gap / 2, yBottom);
+            _fg = fg;
+            _bg = bg;
+            _step = sharedStep;
             drawGearGroup(dc, frontX, yTop, frontWidth, graphHeight,
-                g[2], g[0], true, sharedStep, fg, bg);
+                g[2], g[0], true);
             drawGearGroup(dc, rearX, yTop, rearWidth, graphHeight,
-                g[3], g[1], false, sharedStep, fg, bg);
+                g[3], g[1], false);
         }
     }
 }
