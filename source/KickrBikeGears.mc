@@ -1,4 +1,4 @@
-// KickrBikeGears 1.1.0: clean daily-use build, based on working revision 1.0.0.
+// KickrBikeGears 1.2.0: adaptive layout, production configuration.
 // Protocol reference (zero-based positions in bytes 2 and 3):
 // https://github.com/stareat/wahoo-kickr-bike-shift-display/blob/main/wahoo-kickr-bike-shift-display.ino
 using Toybox.Application;
@@ -9,7 +9,7 @@ using Toybox.System;
 using Toybox.WatchUi;
 
 module KickrConfig {
-    const VERSION = "1.1.0";
+    const VERSION = "1.2.0";
     // true = synthetic gears, clearly labelled DEMO. false = real BLE only.
     const DEMO = false;
     const DEMO_FRONT_COUNT = 3;
@@ -101,6 +101,7 @@ class KickrBle extends Ble.BleDelegate {
 
     function start() {
         _active = true;
+        _profileReady = false;
         try {
             log("Version " + KickrConfig.VERSION + "; real BLE; exact name filter=" + KickrConfig.BIKE_NAME);
             Ble.setDelegate(self);
@@ -182,8 +183,12 @@ class KickrBle extends Ble.BleDelegate {
                     " named=" + _scanNamedPackets.toString());
             }
             fail("BLE timeout");
-        } else if (isState("register") && now - _since > 15000) {
-            setState("fatal", "Profile timeout");
+       } else if (isState("register") && now - _since > 15000) {
+            // Some older Edge firmware (e.g. Edge 830) never calls
+            // onProfileRegister. Try scanning anyway instead of giving up.
+            log("PROFILE CALLBACK TIMEOUT: scanning anyway");
+            _profileReady = true;
+            scan();
         }
         // Do not expire a gear just because no shift occurred:
         // notifications are event-driven, not a heartbeat.
@@ -191,6 +196,8 @@ class KickrBle extends Ble.BleDelegate {
 
     function onProfileRegister(uuid, result) {
         if (!_active || !uuid.equals(_service)) { return; }
+        // Late callback after the timeout fallback: scanning already started.
+        if (_profileReady) { return; }
         if (result != Ble.STATUS_SUCCESS) {
             setState("fatal", "Profile error " + result.toString());
             return;
@@ -370,7 +377,7 @@ class KickrBikeGearsView extends WatchUi.DataField {
     }
 
     // Schematic sizes, not actual tooth counts. Selected position is 1-based.
-      // Older Edge devices (API 3.x) allow at most 9 arguments per call.
+    // Older Edge devices (API 3.x) allow at most 9 arguments per call.
     var _fg = Gfx.COLOR_BLACK;
     var _bg = Gfx.COLOR_WHITE;
     var _step = 0;
@@ -380,7 +387,7 @@ class KickrBikeGearsView extends WatchUi.DataField {
         var step = _step;
         var fg = _fg;
         var bg = _bg;
-        var barWidth = step - 3;
+        var barWidth = step - (step < 8 ? 2 : 3);
         if (barWidth < 2 || height < 8) { return; }
         var startX = x + ((width - count * step) / 2).toNumber();
         var minHeight = (height / 4).toNumber();
@@ -407,87 +414,251 @@ class KickrBikeGearsView extends WatchUi.DataField {
         }
     }
 
+    // Use a fixed three-digit budget even for 1/1. Each font is measured
+    // once, independently of the current gear, field position and BLE state.
+    var _fonts as Lang.Array<Gfx.FontDefinition> = [
+                  Gfx.FONT_NUMBER_THAI_HOT, Gfx.FONT_NUMBER_HOT,
+                  Gfx.FONT_NUMBER_MEDIUM, Gfx.FONT_NUMBER_MILD,
+                  Gfx.FONT_LARGE, Gfx.FONT_MEDIUM, Gfx.FONT_SMALL,
+                  Gfx.FONT_TINY, Gfx.FONT_XTINY] as Lang.Array<Gfx.FontDefinition>;
+    var _digitWidths as Lang.Array<Lang.Number> = [0, 0, 0, 0, 0, 0, 0, 0, 0] as Lang.Array<Lang.Number>;
+
+    function digitWidth(dc, index as Lang.Number) as Lang.Number {
+        if (_digitWidths[index] == 0) {
+            var widest = 0;
+            for (var d = 0; d < 10; d += 1) {
+                var dw = dc.getTextWidthInPixels(d.toString(), _fonts[index]);
+                if (dw > widest) { widest = dw; }
+            }
+            _digitWidths[index] = widest;
+        }
+        return _digitWidths[index];
+    }
+
+    function slashSpace(fh) {
+        var space = (fh / 4).toNumber();
+        return space < 4 ? 4 : space;
+    }
+
+    // Font names alone do not guarantee the same size order on every Edge.
+    function gearFont(dc, maxW, maxH) as Lang.Number {
+        var best = -1;
+        var tallest = 0;
+        for (var i = 0; i < _fonts.size(); i += 1) {
+            var fh = dc.getFontHeight(_fonts[i]);
+            if (fh <= tallest || fh > maxH) { continue; }
+            var need = 3 * digitWidth(dc, i) + 2 * slashSpace(fh);
+            if (need <= maxW) {
+                best = i;
+                tallest = fh;
+            }
+        }
+        return best;
+    }
+
+    // Draw the separator ourselves: some number fonts lack the slash glyph.
+    function drawRatio(dc, cx, top, index as Lang.Number, g as Lang.Array<Lang.Number>) {
+        var font = _fonts[index];
+        var fh = dc.getFontHeight(font);
+        var a = g[0].toString();
+        var b = g[1].toString();
+        var wa = dc.getTextWidthInPixels(a, font);
+        var wb = dc.getTextWidthInPixels(b, font);
+        var space = slashSpace(fh);
+        var mid = cx + ((wa - wb) / 2).toNumber();
+        var cy = top + (fh / 2).toNumber();
+        var dx = (space / 2).toNumber();
+        var dy = (fh * 28 / 100).toNumber();
+        var pen = (fh / 15).toNumber();
+        if (pen < 1) { pen = 1; }
+        dc.drawText(mid - space - wa, top, font, a, Gfx.TEXT_JUSTIFY_LEFT);
+        dc.setPenWidth(pen);
+        dc.drawLine(mid - dx, cy + dy, mid + dx, cy - dy);
+        dc.setPenWidth(1);
+        dc.drawText(mid + space, top, font, b, Gfx.TEXT_JUSTIFY_LEFT);
+    }
+
+    // Centre within the real box, but use a common font budget for rows
+    // split by dividers. A five-row Edge page may end in a taller last row.
+    function heightBudget(h) {
+        if (h < 58) { return h; }
+        if (h < 62) { return 58; }
+        if (h < 74) { return 62; }
+        if (h < 88) { return 74; }
+        if (h < 96) { return 88; }
+        if (h < 114) { return 96; }
+        if (h < 126) { return 114; }
+        if (h < 138) { return 126; }
+        return ((h + 4) / 10).toNumber() * 10 - 4;
+    }
+
+    function drawPair(dc, cx, top, width, height, title, g as Lang.Array<Lang.Number>, index as Lang.Number) {
+        var small = Gfx.FONT_XTINY;
+        var sh = dc.getFontHeight(small);
+        var fh = dc.getFontHeight(_fonts[index]);
+        var y = top + ((height - sh - fh) / 2).toNumber();
+        if (dc.getTextWidthInPixels(title, small) > width) {
+            title = KickrConfig.DEMO ? "DEMO" : "KICKR";
+        }
+        dc.drawText(cx, y, small, title, Gfx.TEXT_JUSTIFY_CENTER);
+        drawRatio(dc, cx, y + sh, index, g);
+    }
+
+    // Reserve identical bar widths for both groups before choosing a layout.
+    function barStep(width, g as Lang.Array<Lang.Number>) {
+        var usable = width - 10;
+        var frontWidth = (usable / 4).toNumber();
+        var a = (frontWidth / g[2]).toNumber();
+        var b = ((usable - frontWidth) / g[3]).toNumber();
+        return a < b ? a : b;
+    }
+
+    function drawGraph(dc, x, y, width, height, g as Lang.Array<Lang.Number>, labels) {
+        var frontWidth = ((width - 10) / 4).toNumber();
+        var rearWidth = width - 10 - frontWidth;
+        var rearX = x + frontWidth + 10;
+        var small = Gfx.FONT_XTINY;
+        _step = barStep(width, g);
+        if (labels) {
+            var left = "FRONT";
+            var right = "REAR";
+            if (dc.getTextWidthInPixels(left, small) > frontWidth - 2) { left = "F"; }
+            if (dc.getTextWidthInPixels(right, small) > rearWidth - 2) { right = "R"; }
+            dc.drawText(x + frontWidth / 2, y, small, left, Gfx.TEXT_JUSTIFY_CENTER);
+            dc.drawText(rearX + rearWidth / 2, y, small, right, Gfx.TEXT_JUSTIFY_CENTER);
+            var offset = dc.getFontHeight(small) + 2;
+            y += offset;
+            height -= offset;
+        }
+        dc.drawLine(rearX - 5, y, rearX - 5, y + height - 1);
+        drawGearGroup(dc, x, y, frontWidth, height, g[2], g[0], true);
+        drawGearGroup(dc, rearX, y, rearWidth, height, g[3], g[1], false);
+    }
+
+    // A very shallow full-width strip has no room to stack a heading
+    // above the value. Place the title, ratio and gears on a single line.
+    function strip(dc, w, h, bw, bh, title, g as Lang.Array<Lang.Number>) {
+        if (bw < 364 || bh > 74 || bh < 42) { return false; }
+        var small = Gfx.FONT_XTINY;
+        var tw = dc.getTextWidthInPixels(title, small);
+        var labelW = dc.getTextWidthInPixels("DEMO - KICKR", small);
+        var realW = dc.getTextWidthInPixels("KICKR SHIFT", small);
+        if (realW > labelW) { labelW = realW; }
+        var col = (bw / 4).toNumber();
+        var graphW = bw - labelW - col - 22;
+        var index = gearFont(dc, col - 2, bh - 4);
+        if (index < 0 || barStep(graphW, g) < 5 || tw > labelW) { return false; }
+        var pad = ((w - bw) / 2).toNumber() + 4;
+        var y = ((h - dc.getFontHeight(small)) / 2).toNumber();
+        dc.drawText(pad + labelW / 2, y, small, title, Gfx.TEXT_JUSTIFY_CENTER);
+        var top = ((h - dc.getFontHeight(_fonts[index])) / 2).toNumber();
+        drawRatio(dc, pad + labelW + 7 + col / 2, top, index, g);
+        drawGraph(dc, pad + labelW + col + 14, 6, graphW, h - 12, g, false);
+        return true;
+    }
+
+    // Short, wide rows: put the current ratio beside the graph rather
+    // than squeezing the graph between three lines of text.
+    function wideRow(dc, w, h, bw, bh, title, g as Lang.Array<Lang.Number>) {
+        if (bh < 58 || bw < 196 || bw * 10 < bh * 27) { return false; }
+        var col = (bw * 2 / 5).toNumber();
+        var graphW = bw - col - 10;
+        if (barStep(graphW, g) < 5) { return false; }
+        var sh = dc.getFontHeight(Gfx.FONT_XTINY);
+        var cap = bh - sh - 2;
+        // Match the same row in a half-width slot, even when a taller
+        // number font would fit the full-width slot on its own.
+        if (cap > 64 && bh <= 166) { cap = 64; }
+        var index = gearFont(dc, col - 4, cap);
+        if (index < 0) { return false; }
+        var pad = ((w - bw) / 2).toNumber();
+        drawPair(dc, pad + col / 2, 0, col - 4, h, title, g, index);
+        var margin = (h / 10).toNumber();
+        var limit = (graphW * 44 / 100).toNumber();
+        if (h - 2 * margin > limit) { margin = ((h - limit) / 2).toNumber(); }
+        drawGraph(dc, pad + col + 6, margin, graphW, h - 2 * margin, g, false);
+        return true;
+    }
+
+    function stacked(dc, w, h, bw, bh, title, g as Lang.Array<Lang.Number>) {
+        var small = Gfx.FONT_XTINY;
+        var sh = dc.getFontHeight(small);
+        var graphW = bw - 10;
+        if (barStep(graphW, g) < 5) { return false; }
+        // Grow the bar area gradually, without shrinking the ratio when
+        // the next taller layout becomes available.
+        var minGraph = ((bh - 64) / 2).toNumber();
+        if (minGraph > bh * 3 / 10) { minGraph = (bh * 3 / 10).toNumber(); }
+        if (minGraph < 24) { minGraph = 24; }
+        if (bh == 114) { minGraph = 24; }
+        var cap = (bh * 2 / 5).toNumber();
+        if (cap < 64) { cap = 64; }
+        if (cap > sh * 5) { cap = sh * 5; }
+        var room = bh - sh - minGraph - 6;
+        if (cap > room) { cap = room; }
+        var index = gearFont(dc, bw - 8, cap);
+        if (index < 0) { return false; }
+        var header = sh + dc.getFontHeight(_fonts[index]);
+        var y = header + 2;
+        var graphH = h - y - 4;
+        var spare = bh - header - 6 - minGraph;
+        drawPair(dc, w / 2, 1, bw - 8, header, title, g, index);
+
+        // Secondary text never displaces a usable graph. Budget the footer
+        // independently of whether the current rear position has two digits.
+        if (spare >= sh + 4 &&
+            dc.getTextWidthInPixels("Front /  Rear /", small) +
+                6 * digitWidth(dc, 8) <= bw - 8) {
+            var detail = "Front " + g[0].toString() + "/" + g[2].toString() +
+                         "  Rear " + g[1].toString() + "/" + g[3].toString();
+            dc.drawText(w / 2, h - sh - 2, small, detail, Gfx.TEXT_JUSTIFY_CENTER);
+            graphH -= sh + 3;
+            spare -= sh + 3;
+        }
+        drawGraph(dc, (w - graphW) / 2, y, graphW, graphH, g,
+                  bw >= 180 && spare >= sh + 6);
+        return true;
+    }
+
     function onUpdate(dc) {
         if (!KickrConfig.DEMO) { _ble.tick(); }
         var w = dc.getWidth();
         var h = dc.getHeight();
-        var bg = getBackgroundColor();
-        var fg = bg == Gfx.COLOR_BLACK ? Gfx.COLOR_WHITE : Gfx.COLOR_BLACK;
-        dc.setColor(fg, bg);
+        _bg = getBackgroundColor();
+        _fg = _bg == Gfx.COLOR_BLACK ? Gfx.COLOR_WHITE : Gfx.COLOR_BLACK;
+        dc.setColor(_fg, _bg);
         dc.clear();
         var g = KickrConfig.DEMO ? _demoGears : _ble.gears;
         var title = KickrConfig.DEMO ? "DEMO - KICKR" : "KICKR SHIFT";
         var small = Gfx.FONT_XTINY;
         var sh = dc.getFontHeight(small);
-        var value = g == null ? "-- / --" :
-            g[0].toString() + " / " + g[1].toString();
-        // Use a text font: number-only fonts need not contain the "/" glyph.
-        var font = Gfx.FONT_LARGE;
-        if (dc.getTextWidthInPixels(value, font) > w - 12 ||
-            dc.getFontHeight(font) > h - 2 * sh - 8) {
-            font = Gfx.FONT_MEDIUM;
-        }
-        if (dc.getTextWidthInPixels(value, font) > w - 12) {
-            font = Gfx.FONT_SMALL;
-        }
-        var vh = dc.getFontHeight(font);
-
-        // Compact fields: keep DEMO explicit, prioritize the numeric value.
-        if (h < sh + vh + sh + 14) {
-            fittedText(dc, title, 0, w - 6, small);
-            var compact = g == null ?
-                (KickrConfig.DEMO ? "DEMO" : _ble.statusText) : value;
-            fittedText(dc, compact, sh, w - 8, g == null ? small : font);
+        if (g == null) {
+            var line = (h - sh) / 2;
+            if (h >= 2 * sh + 2) {
+                fittedText(dc, title, 1, w - 6, small);
+                line = sh + (h - 2 * sh) / 2;
+            }
+            if (h >= 3 * sh + dc.getFontHeight(Gfx.FONT_MEDIUM) + 8) {
+                fittedText(dc, "-- / --", sh + 3, w - 8, Gfx.FONT_MEDIUM);
+                line = h - sh - 2;
+            }
+            fittedText(dc, _ble.statusText, line, w - 6, small);
             return;
         }
-        fittedText(dc, title, 2, w - 8, small);
-        var yValue = sh + 4;
-        fittedText(dc, value, yValue, w - 12, font);
-        var detail = g == null ? _ble.statusText :
-            "Front " + g[0].toString() + "/" + g[2].toString() +
-            "  Rear " + g[1].toString() + "/" + g[3].toString();
-        fittedText(dc, detail, h - sh - 2, w - 8, small);
 
-        var yTop = yValue + vh + 5;
-        var yBottom = h - sh - 7;
-        if (g != null && yBottom - yTop >= 14) {
-            var gap = 14;
-            var usable = w - 16 - gap;
-            var frontWidth = (usable / 4).toNumber();
-            var rearWidth = usable - frontWidth;
-            var sharedStep = (rearWidth / g[3]).toNumber();
-            var frontStep = (frontWidth / g[2]).toNumber();
-            if (frontStep < sharedStep) { sharedStep = frontStep; }
-            var frontX = 8;
-            var rearX = frontX + frontWidth + gap;
-            // Labels on large fields; numeric front/rear positions stay visible
-            // on compact fields where a graph or its labels cannot fit.
-            if (w >= 180 && yBottom - yTop >= sh + 32) {
-                var frontLabel = "FRONT";
-                var rearLabel = "REAR";
-                if (dc.getTextWidthInPixels(frontLabel, small) > frontWidth) {
-                    frontLabel = "F";
-                }
-                if (dc.getTextWidthInPixels(rearLabel, small) > rearWidth) {
-                    rearLabel = "R";
-                }
-                dc.drawText(frontX + frontWidth / 2, yTop, small,
-                    frontLabel, Gfx.TEXT_JUSTIFY_CENTER);
-                dc.drawText(rearX + rearWidth / 2, yTop, small,
-                    rearLabel, Gfx.TEXT_JUSTIFY_CENTER);
-                yTop += sh + 4;
-            }
-            var graphHeight = yBottom - yTop;
-            dc.setColor(fg, bg);
-            dc.drawLine(frontX + frontWidth + gap / 2, yTop,
-                frontX + frontWidth + gap / 2, yBottom);
-            _fg = fg;
-            _bg = bg;
-            _step = sharedStep;
-            drawGearGroup(dc, frontX, yTop, frontWidth, graphHeight,
-                g[2], g[0], true);
-            drawGearGroup(dc, rearX, yTop, rearWidth, graphHeight,
-                g[3], g[1], false);
+        var bw = ((w + 4) / 8).toNumber() * 8 - 4;
+        var bh = heightBudget(h);
+        if (strip(dc, w, h, bw, bh, title, g)) { return; }
+        if (wideRow(dc, w, h, bw, bh, title, g)) { return; }
+        if (bh >= 74 && stacked(dc, w, h, bw, bh, title, g)) { return; }
+        // Smallest slots: keep the largest stable ratio and no micro-bars.
+        var index = gearFont(dc, bw - 4, bh - sh);
+        if (index >= 0) {
+            drawPair(dc, w / 2, 0, bw - 4, h, title, g, index);
+        } else {
+            var value = g[0].toString() + "/" + g[1].toString();
+            if (KickrConfig.DEMO) { value = "DEMO " + value; }
+            fittedText(dc, value, (h - sh) / 2, w - 2, small);
         }
     }
 }
